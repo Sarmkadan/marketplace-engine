@@ -38,7 +38,7 @@ RUN dotnet publish -c Release -o /app/publish \
     --verbosity minimal
 
 # Runtime stage
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine
+FROM mcr.microsoft.com/dotnet/aspnet:11.0-alpine
 
 # Create non-root user for security
 RUN adduser -D -u 1001 appuser
