@@ -56,6 +56,7 @@ namespace MarketplaceEngine.Tests
 
             _mockListingRepository.Setup(r => r.GetByIdAsync(listingId)).ReturnsAsync(listing);
             _mockUserRepository.Setup(r => r.GetByIdAsync(buyerId)).ReturnsAsync(buyer);
+            _mockPaymentRepository.Setup(r => r.GetByListingIdAsync(listingId)).ReturnsAsync(new List<Payment>());
 
             // Act
             var result = await _orderProcessor.PlaceOrderAsync(listingId, buyerId, paymentMethod);
@@ -129,6 +130,7 @@ namespace MarketplaceEngine.Tests
             };
 
             _mockPaymentRepository.Setup(r => r.GetByIdAsync(paymentId)).ReturnsAsync(payment);
+            _mockPaymentRepository.Setup(r => r.GetByListingIdAsync(listingId)).ReturnsAsync(new List<Payment> { payment });
             _mockListingRepository.Setup(r => r.GetByIdAsync(listingId)).ReturnsAsync(listing);
 
             // Act
@@ -137,6 +139,95 @@ namespace MarketplaceEngine.Tests
             // Assert
             Assert.NotNull(result);
             Assert.Equal(PaymentStatus.Completed, result.Status);
+        }
+
+        [Fact]
+        public async Task ConfirmOrderAsync_ConcurrentConfirmsOnSameListing_LeavesExactlyOneCompleted()
+        {
+            // Arrange
+            var listingId = Guid.NewGuid();
+            var listing = new Listing { Id = listingId, Status = ListingStatus.Active };
+            var payments = new List<Payment>
+            {
+                new Payment { Id = Guid.NewGuid(), ListingId = listingId, Status = PaymentStatus.Pending },
+                new Payment { Id = Guid.NewGuid(), ListingId = listingId, Status = PaymentStatus.Pending }
+            };
+
+            // The delay widens the window in which both confirms would read a Pending payment.
+            _mockPaymentRepository.Setup(r => r.GetByIdAsync(It.IsAny<Guid>()))
+                .Returns<Guid>(async id =>
+                {
+                    await Task.Delay(20);
+                    return payments.FirstOrDefault(p => p.Id == id);
+                });
+            _mockPaymentRepository.Setup(r => r.GetByListingIdAsync(listingId))
+                .ReturnsAsync(() => payments.Where(p => p.ListingId == listingId).ToList());
+            _mockPaymentRepository.Setup(r => r.UpdateAsync(It.IsAny<Payment>()))
+                .ReturnsAsync((Payment p) => p);
+            _mockListingRepository.Setup(r => r.GetByIdAsync(listingId)).ReturnsAsync(listing);
+            _mockListingRepository.Setup(r => r.UpdateAsync(It.IsAny<Listing>()))
+                .ReturnsAsync((Listing l) => l);
+
+            // Act
+            var outcomes = await Task.WhenAll(
+                CaptureAsync(_orderProcessor.ConfirmOrderAsync(payments[0].Id)),
+                CaptureAsync(_orderProcessor.ConfirmOrderAsync(payments[1].Id)));
+
+            // Assert
+            Assert.Single(outcomes, o => o is null);
+            Assert.Single(outcomes, o => o is MarketplaceException);
+            Assert.Single(payments, p => p.Status == PaymentStatus.Completed);
+            Assert.Equal(ListingStatus.Delisted, listing.Status);
+        }
+
+        [Fact]
+        public async Task PlaceOrderAsync_AfterCompletedSale_ThrowsMarketplaceException()
+        {
+            // Arrange
+            var listingId = Guid.NewGuid();
+            var buyerId = Guid.NewGuid();
+            var sellerId = Guid.NewGuid();
+
+            // Listing still reports Active, so only the completed-payment guard can reject the order.
+            var listing = new Listing
+            {
+                Id = listingId,
+                SellerId = sellerId,
+                Status = ListingStatus.Active,
+                Price = new Money(100, "USD")
+            };
+            var completedPayment = new Payment
+            {
+                Id = Guid.NewGuid(),
+                ListingId = listingId,
+                BuyerId = Guid.NewGuid(),
+                SellerId = sellerId,
+                Status = PaymentStatus.Completed
+            };
+
+            _mockListingRepository.Setup(r => r.GetByIdAsync(listingId)).ReturnsAsync(listing);
+            _mockUserRepository.Setup(r => r.GetByIdAsync(buyerId)).ReturnsAsync(new User { Id = buyerId });
+            _mockPaymentRepository.Setup(r => r.GetByListingIdAsync(listingId))
+                .ReturnsAsync(new List<Payment> { completedPayment });
+
+            // Act & Assert
+            await Assert.ThrowsAsync<MarketplaceException>(() =>
+                _orderProcessor.PlaceOrderAsync(listingId, buyerId, "card"));
+
+            _mockPaymentRepository.Verify(r => r.AddAsync(It.IsAny<Payment>()), Times.Never);
+        }
+
+        private static async Task<Exception?> CaptureAsync(Task task)
+        {
+            try
+            {
+                await task;
+                return null;
+            }
+            catch (Exception ex)
+            {
+                return ex;
+            }
         }
 
         [Fact]

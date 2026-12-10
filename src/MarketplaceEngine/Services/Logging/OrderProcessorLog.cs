@@ -86,4 +86,12 @@ internal static partial class OrderProcessorLog
     [LoggerMessage(EventId = 5015, Level = LogLevel.Information,
         Message = "Retrieved {Count} orders for buyer {BuyerId}")]
     public static partial void OrdersRetrieved(ILogger logger, int count, Guid buyerId);
+
+    [LoggerMessage(EventId = 5018, Level = LogLevel.Warning,
+        Message = "Listing {ListingId} already has an order in progress or completed")]
+    public static partial void ListingAlreadyOrdered(ILogger logger, Guid listingId);
+
+    [LoggerMessage(EventId = 5019, Level = LogLevel.Warning,
+        Message = "Payment {OrderId} rejected: listing {ListingId} already sold")]
+    public static partial void ListingAlreadySold(ILogger logger, Guid orderId, Guid listingId);
 }

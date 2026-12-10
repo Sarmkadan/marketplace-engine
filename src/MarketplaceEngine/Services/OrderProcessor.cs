@@ -101,6 +101,13 @@ public class OrderProcessor : IDisposable
                 throw new MarketplaceException("Buyer cannot purchase their own listing.");
             }
 
+            var listingPayments = await _paymentRepository.GetByListingIdAsync(listingId);
+            if (listingPayments.Any(p => p.Status is PaymentStatus.Processing or PaymentStatus.Completed))
+            {
+                OrderProcessorLog.ListingAlreadyOrdered(_logger, listingId);
+                throw new MarketplaceException($"Listing {listingId} already has an order in progress or completed.");
+            }
+
             var buyer = await _userRepository.GetByIdAsync(buyerId);
             if (buyer is null)
             {
@@ -148,38 +155,54 @@ public class OrderProcessor : IDisposable
             throw new ArgumentException("Payment ID cannot be empty.", nameof(paymentId));
         }
 
-        var payment = await _paymentRepository.GetByIdAsync(paymentId);
-        if (payment is null)
+        await _processingLock.WaitAsync();
+        try
         {
-            OrderProcessorLog.OrderNotFound(_logger, paymentId);
-            throw new MarketplaceException($"Payment {paymentId} not found.");
-        }
-
-        if (payment.Status != PaymentStatus.Pending && payment.Status != PaymentStatus.Processing)
-        {
-            OrderProcessorLog.OrderNotConfirmable(_logger, paymentId, payment.Status);
-            throw new MarketplaceException($"Payment {paymentId} cannot be confirmed (status: {payment.Status}).");
-        }
-
-        using (_logger.BeginScope("OrderId: {OrderId}", paymentId))
-        {
-            payment.Status = PaymentStatus.Completed;
-            payment.CompletedAt = DateTime.UtcNow;
-            payment.UpdatedAt = DateTime.UtcNow;
-
-            var listing = await _listingRepository.GetByIdAsync(payment.ListingId);
-            if (listing is not null)
+            var payment = await _paymentRepository.GetByIdAsync(paymentId);
+            if (payment is null)
             {
-                listing.Status = ListingStatus.Delisted;
-                await _listingRepository.UpdateAsync(listing);
-                OrderProcessorLog.ListingDelisted(_logger, listing.Id);
+                OrderProcessorLog.OrderNotFound(_logger, paymentId);
+                throw new MarketplaceException($"Payment {paymentId} not found.");
             }
 
-            await _paymentRepository.UpdateAsync(payment);
-            OrderProcessorLog.OrderConfirmed(_logger, paymentId);
-        }
+            if (payment.Status != PaymentStatus.Pending && payment.Status != PaymentStatus.Processing)
+            {
+                OrderProcessorLog.OrderNotConfirmable(_logger, paymentId, payment.Status);
+                throw new MarketplaceException($"Payment {paymentId} cannot be confirmed (status: {payment.Status}).");
+            }
 
-        return payment;
+            var listingPayments = await _paymentRepository.GetByListingIdAsync(payment.ListingId);
+            if (listingPayments.Any(p => p.Id != paymentId && p.Status == PaymentStatus.Completed))
+            {
+                OrderProcessorLog.ListingAlreadySold(_logger, paymentId, payment.ListingId);
+                throw new MarketplaceException($"Listing {payment.ListingId} has already been sold.");
+            }
+
+            using (_logger.BeginScope("OrderId: {OrderId}", paymentId))
+            {
+                payment.Status = PaymentStatus.Completed;
+                payment.CompletedAt = DateTime.UtcNow;
+                payment.UpdatedAt = DateTime.UtcNow;
+
+                await _paymentRepository.UpdateAsync(payment);
+
+                var listing = await _listingRepository.GetByIdAsync(payment.ListingId);
+                if (listing is not null)
+                {
+                    listing.Status = ListingStatus.Delisted;
+                    await _listingRepository.UpdateAsync(listing);
+                    OrderProcessorLog.ListingDelisted(_logger, listing.Id);
+                }
+
+                OrderProcessorLog.OrderConfirmed(_logger, paymentId);
+            }
+
+            return payment;
+        }
+        finally
+        {
+            _processingLock.Release();
+        }
     }
 
     /// <summary>
