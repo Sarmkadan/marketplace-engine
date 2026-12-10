@@ -65,12 +65,64 @@ public class PaymentGatewayLoggingTests
 
         warning.Level.Should().Be(LogLevel.Warning);
         warning.Properties["OrderId"].Should().Be(payment.Id);
-        warning.Properties["DeclineCode"].Should().Be("simulated_decline");
-        warning.Message.Should().Contain(payment.Id.ToString()).And.Contain("simulated_decline");
+        warning.Properties["DeclineCode"].Should().Be(PaymentErrorCodes.AuthorizationDeclined);
+        warning.Message.Should().Contain(payment.Id.ToString()).And.Contain(PaymentErrorCodes.AuthorizationDeclined);
 
         entries.Should().NotContain(e =>
             e.Message.Contains(CardNumberCanary) ||
             e.Properties.Values.Any(v => v != null && v.ToString()!.Contains(CardNumberCanary)));
+    }
+
+    /// <summary>
+    /// A real provider's decline is recognised by its error code, not its message: the gateway logs
+    /// AuthorizationDeclined (not AuthorizationErrored) and leaves the payment Pending without persisting it.
+    /// </summary>
+    [Fact]
+    public async Task AuthorizeAsync_ProviderDeclineWithCustomMessage_LogsDeclinedNotErrored()
+    {
+        // Arrange
+        var payment = CreatePendingPayment();
+        _paymentRepoMock.Setup(r => r.GetByIdAsync(payment.Id)).ReturnsAsync(payment);
+
+        var gateway = new PaymentGateway(
+            _paymentRepoMock.Object,
+            CreateLogger(),
+            new DecliningPaymentProvider("Card issuer rejected the transaction: do not honour."));
+
+        // Act
+        Func<Task> act = () => gateway.AuthorizeAsync(payment.Id);
+
+        // Assert
+        await act.Should().ThrowAsync<MarketplaceException>();
+
+        var entries = _loggerProvider.Entries;
+        var warning = entries.Should().ContainSingle(e => e.EventId.Name == "AuthorizationDeclined").Subject;
+        warning.Level.Should().Be(LogLevel.Warning);
+        warning.Properties["DeclineCode"].Should().Be(PaymentErrorCodes.AuthorizationDeclined);
+
+        entries.Should().NotContain(e => e.EventId.Name == "AuthorizationErrored");
+        payment.Status.Should().Be(PaymentStatus.Pending);
+        _paymentRepoMock.Verify(r => r.UpdateAsync(It.IsAny<Payment>()), Times.Never);
+    }
+
+    /// <summary>
+    /// Payment provider that always declines with <see cref="PaymentErrorCodes.AuthorizationDeclined"/> and a caller-supplied message.
+    /// </summary>
+    private sealed class DecliningPaymentProvider : IPaymentProvider
+    {
+        private readonly string _message;
+
+        public DecliningPaymentProvider(string message)
+        {
+            _message = message;
+        }
+
+        public Task<Payment> AuthorizeAsync(Payment payment) =>
+            throw new MarketplaceException(_message, PaymentErrorCodes.AuthorizationDeclined);
+
+        public Task<Payment> CaptureAsync(Payment payment) => throw new NotSupportedException();
+
+        public Task<Payment> RefundAsync(Payment payment, string reason) => throw new NotSupportedException();
     }
 
     /// <summary>

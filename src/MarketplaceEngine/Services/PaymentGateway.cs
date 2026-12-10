@@ -43,6 +43,18 @@ public interface IPaymentProvider
 }
 
 /// <summary>
+/// Machine-readable error codes that payment providers attach to <see cref="MarketplaceException.ErrorCode"/>.
+/// </summary>
+public static class PaymentErrorCodes
+{
+    /// <summary>
+    /// Thrown by a provider when it declines an authorization. <see cref="PaymentGateway"/> logs this as a decline
+    /// rather than an unexpected error, and leaves the payment in its current state.
+    /// </summary>
+    public const string AuthorizationDeclined = "authorization_declined";
+}
+
+/// <summary>
 /// Default payment provider that simulates success or failure based on a configured failure rate.
 /// Used when no real provider is configured.
 /// </summary>
@@ -51,7 +63,6 @@ public class DefaultPaymentProvider : IPaymentProvider
     private const string TransactionIdPrefix = "txn_";
     private const int TransactionIdLength = 24;
     private const string SimulatedDeclineReason = "Authorization declined by provider (simulated).";
-    private const string SimulatedDeclineCode = "simulated_decline";
     private const double MinSimulatedFailureRate = 0.0;
     private const double MaxSimulatedFailureRate = 1.0;
 
@@ -67,7 +78,7 @@ public class DefaultPaymentProvider : IPaymentProvider
         if (ShouldSimulateFailure())
         {
             // Do not update payment state on failure - let caller handle retries
-            throw new MarketplaceException(SimulatedDeclineReason, SimulatedDeclineCode);
+            throw new MarketplaceException(SimulatedDeclineReason, PaymentErrorCodes.AuthorizationDeclined);
         }
 
         payment.Status = PaymentStatus.Processing;
@@ -113,6 +124,9 @@ public class DefaultPaymentProvider : IPaymentProvider
 
 public class PaymentGateway
 {
+    // Code previously emitted by DefaultPaymentProvider; still treated as a decline for compatibility.
+    private const string LegacySimulatedDeclineCode = "simulated_decline";
+
     private readonly IPaymentRepository _paymentRepository;
     private readonly ILogger<PaymentGateway> _logger;
     private readonly IPaymentProvider _provider;
@@ -186,7 +200,7 @@ public class PaymentGateway
 
             return authorizedPayment;
         }
-        catch (MarketplaceException ex) when (ex.Message == "Authorization declined by provider (simulated).")
+        catch (MarketplaceException ex) when (ex.ErrorCode is PaymentErrorCodes.AuthorizationDeclined or LegacySimulatedDeclineCode)
         {
             PaymentGatewayLog.AuthorizationDeclined(_logger, paymentId, idempotencyKey, ex.ErrorCode ?? "unknown");
             throw; // Re-throw the specific decline exception
