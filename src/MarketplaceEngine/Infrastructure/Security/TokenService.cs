@@ -49,10 +49,11 @@ public class TokenService
 {
     private readonly ILogger<TokenService> _logger;
     private readonly string _tokenSecret;
-    private readonly ConcurrentDictionary<string, byte> _revokedTokens = new();
+    private readonly ConcurrentDictionary<string, DateTime> _revokedTokens = new();
     private const int TokenLengthBytes = 32;
     private const int TokenExpirationDays = 30;
-    private const byte RevokedTokenMarker = 0;
+    private const int RevocationPruneThreshold = 1024;
+    private int _pruneThreshold = RevocationPruneThreshold;
     private const string Base64UrlPlus = "+";
     private const string Base64UrlMinus = "-";
     private const string Base64UrlSlash = "/";
@@ -114,10 +115,16 @@ public class TokenService
             return false;
         }
 
-        if (_revokedTokens.ContainsKey(token.Token))
+        var tokenHash = HashToken(token.Token);
+        if (_revokedTokens.TryGetValue(tokenHash, out var revokedUntil))
         {
-            _logger.LogWarning("Token validation failed: token has been revoked");
-            return false;
+            if (DateTime.UtcNow <= revokedUntil)
+            {
+                _logger.LogWarning("Token validation failed: token has been revoked");
+                return false;
+            }
+
+            _revokedTokens.TryRemove(new KeyValuePair<string, DateTime>(tokenHash, revokedUntil));
         }
 
         return true;
@@ -139,17 +146,46 @@ public class TokenService
     }
 
     /// <summary>
-    /// Revokes a token, adding it to the in-memory blacklist checked by <see cref="IsTokenValid"/>.
+    /// Revokes a token for the default token lifetime, adding it to the in-memory blacklist checked by <see cref="IsTokenValid"/>.
     /// In production, store revoked token hashes in a distributed blacklist cache.
     /// </summary>
     /// <param name="tokenValue">The token value to revoke.</param>
     /// <exception cref="ArgumentException"><paramref name="tokenValue"/> is null or whitespace.</exception>
-    public void RevokeToken(string tokenValue)
+    public void RevokeToken(string tokenValue) =>
+        RevokeToken(tokenValue, DateTime.UtcNow.AddDays(TokenExpirationDays));
+
+    /// <summary>
+    /// Revokes a token until the given UTC expiry, after which its blacklist entry is discarded.
+    /// Only the token's hash is stored. <paramref name="expiresAt"/> must not be earlier than the token's own
+    /// <see cref="ApiToken.ExpiresAt"/>; otherwise the token becomes valid again once the entry expires.
+    /// </summary>
+    /// <param name="tokenValue">The token value to revoke.</param>
+    /// <param name="expiresAt">The UTC date and time after which the revocation entry is no longer needed.</param>
+    /// <exception cref="ArgumentException"><paramref name="tokenValue"/> is null or whitespace.</exception>
+    public void RevokeToken(string tokenValue, DateTime expiresAt)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(tokenValue);
 
-        _revokedTokens[tokenValue] = RevokedTokenMarker;
+        _revokedTokens[HashToken(tokenValue)] = expiresAt;
         _logger.LogInformation("Token revoked");
+
+        if (_revokedTokens.Count >= _pruneThreshold)
+        {
+            PruneExpiredRevocations();
+            _pruneThreshold = Math.Max(RevocationPruneThreshold, _revokedTokens.Count * 2);
+        }
+    }
+
+    private void PruneExpiredRevocations()
+    {
+        var now = DateTime.UtcNow;
+        foreach (var entry in _revokedTokens)
+        {
+            if (now > entry.Value)
+            {
+                _revokedTokens.TryRemove(entry);
+            }
+        }
     }
 
     private string GenerateRandomToken()
@@ -168,14 +204,13 @@ public class TokenService
     }
 
     /// <summary>
-    /// Hashes a token for secure storage in database.
+    /// Computes the keyed hash under which a token is stored in the revocation list.
     /// </summary>
     /// <param name="token">The token value to hash.</param>
-    /// <returns>The Base64-encoded SHA-256 hash of the token and configured secret.</returns>
+    /// <returns>The Base64-encoded HMAC-SHA256 of the token, keyed with the configured token secret.</returns>
     public string HashToken(string token)
     {
-        using var sha256 = SHA256.Create();
-        var hashedToken = sha256.ComputeHash(Encoding.UTF8.GetBytes(token + _tokenSecret));
+        var hashedToken = HMACSHA256.HashData(Encoding.UTF8.GetBytes(_tokenSecret), Encoding.UTF8.GetBytes(token));
         return Convert.ToBase64String(hashedToken);
     }
 }
@@ -208,7 +243,7 @@ public class ApiKeyValidator
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
 
-        _validApiKeys[apiKey] = userId;
+        _validApiKeys[HashApiKey(apiKey)] = userId;
         _logger.LogInformation("API key registered for user: {UserId}", userId);
     }
 
@@ -228,7 +263,7 @@ public class ApiKeyValidator
             return false;
         }
 
-        if (!_validApiKeys.TryGetValue(apiKey, out userId))
+        if (!_validApiKeys.TryGetValue(HashApiKey(apiKey), out userId))
         {
             _logger.LogWarning("API key validation failed: key not found");
             return false;
@@ -243,7 +278,10 @@ public class ApiKeyValidator
     /// <param name="apiKey">The API key to revoke.</param>
     public void RevokeApiKey(string apiKey)
     {
-        _validApiKeys.TryRemove(apiKey, out _);
+        _validApiKeys.TryRemove(HashApiKey(apiKey), out _);
         _logger.LogInformation("API key revoked");
     }
+
+    private static string HashApiKey(string apiKey) =>
+        Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(apiKey)));
 }
