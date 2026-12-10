@@ -14,7 +14,7 @@ namespace MarketplaceEngine.Infrastructure.Caching;
 /// In production, this would be replaced with Redis for distributed caching.
 /// Implements TTL (Time-To-Live) for automatic cache expiration.
 /// </summary>
-public class CacheService
+public class CacheService : IDisposable
 {
     private static readonly TimeSpan DefaultTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(60);
@@ -25,6 +25,8 @@ public class CacheService
     private readonly ConcurrentDictionary<string, CacheItem> _cache = new();
     private readonly ILogger<CacheService> _logger;
     private readonly CancellationTokenSource _cleanupTokenSource = new();
+    private readonly Task _cleanupTask;
+    private bool _disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="CacheService"/> class
@@ -36,7 +38,7 @@ public class CacheService
         ArgumentNullException.ThrowIfNull(logger);
         _logger = logger;
         // Start background cleanup task to remove expired items
-        _ = StartCleanupTaskAsync();
+        _cleanupTask = StartCleanupTaskAsync();
     }
 
     /// <summary>
@@ -46,15 +48,17 @@ public class CacheService
     /// <typeparam name="T">The type to which the cached value is returned.</typeparam>
     /// <param name="key">The cache key. Null, empty, or whitespace keys return the default value.</param>
     /// <returns>The cached value, or the default value of <typeparamref name="T"/> if not found or expired.</returns>
-    public async Task<T?> GetAsync<T>(string key)
+    public Task<T?> GetAsync<T>(string key)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         if (string.IsNullOrWhiteSpace(key))
-            return default;
+            return Task.FromResult<T?>(default);
 
         if (!_cache.TryGetValue(key, out var item))
         {
             _logger.LogDebug("Cache miss for key: {Key}", key);
-            return default;
+            return Task.FromResult<T?>(default);
         }
 
         // Check if item has expired
@@ -62,7 +66,7 @@ public class CacheService
         {
             _logger.LogDebug("Cache item expired: {Key}", key);
             _cache.TryRemove(key, out _);
-            return default;
+            return Task.FromResult<T?>(default);
         }
 
         _logger.LogDebug("Cache hit for key: {Key}", key);
@@ -70,10 +74,17 @@ public class CacheService
         // Deserialize JSON back to object
         if (item.Value is JsonElement jsonElement)
         {
-            return JsonSerializer.Deserialize<T>(jsonElement.GetRawText());
+            return Task.FromResult(JsonSerializer.Deserialize<T>(jsonElement.GetRawText()));
         }
 
-        return (T?)item.Value;
+        // A value stored under a different type is treated as a miss instead of an InvalidCastException
+        if (item.Value is not T value)
+        {
+            _logger.LogDebug("Cache type mismatch for key: {Key}, requested type: {Type}", key, typeof(T).Name);
+            return Task.FromResult<T?>(default);
+        }
+
+        return Task.FromResult<T?>(value);
     }
 
     /// <summary>
@@ -84,10 +95,12 @@ public class CacheService
     /// <param name="key">The cache key. Null, empty, or whitespace keys are ignored.</param>
     /// <param name="value">The value to store. Null values are ignored.</param>
     /// <param name="ttl">Optional time-to-live for the entry. Defaults to 5 minutes when null.</param>
-    public async Task SetAsync<T>(string key, T value, TimeSpan? ttl = null)
+    public Task SetAsync<T>(string key, T value, TimeSpan? ttl = null)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         if (string.IsNullOrWhiteSpace(key) || value is null)
-            return;
+            return Task.CompletedTask;
 
         var expiresAt = DateTime.UtcNow.Add(ttl ?? DefaultTtl);
 
@@ -102,6 +115,7 @@ public class CacheService
         _cache.AddOrUpdate(key, cacheItem, (_, _) => cacheItem);
 
         _logger.LogDebug("Cache set for key: {Key}, expires at: {ExpiresAt}", key, expiresAt);
+        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -109,10 +123,12 @@ public class CacheService
     /// Keys ending with <c>*</c> remove every key that starts with the prefix before the wildcard.
     /// </summary>
     /// <param name="key">The key to remove, or a prefix pattern ending with <c>*</c>. Null, empty, or whitespace keys are ignored.</param>
-    public async Task RemoveAsync(string key)
+    public Task RemoveAsync(string key)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         if (string.IsNullOrWhiteSpace(key))
-            return;
+            return Task.CompletedTask;
 
         // Support wildcard removal (e.g., "user:*")
         if (key.EndsWith(WildcardSuffix))
@@ -126,32 +142,41 @@ public class CacheService
             }
 
             _logger.LogDebug("Removed {Count} cache items matching pattern: {Pattern}", keysToRemove.Count, key);
-            return;
+            return Task.CompletedTask;
         }
 
         if (_cache.TryRemove(key, out _))
         {
             _logger.LogDebug("Cache item removed: {Key}", key);
         }
+
+        return Task.CompletedTask;
     }
 
     /// <summary>
     /// Clears all items from cache.
     /// Use with caution in production.
     /// </summary>
-    public async Task ClearAsync()
+    /// <exception cref="ObjectDisposedException">Thrown if the service has been disposed.</exception>
+    public Task ClearAsync()
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         var count = _cache.Count;
         _cache.Clear();
         _logger.LogWarning("Cache cleared, {Count} items removed", count);
+        return Task.CompletedTask;
     }
 
     /// <summary>
     /// Gets cache statistics (size, hit rate, etc).
     /// </summary>
     /// <returns>A <see cref="CacheStatistics"/> snapshot of the current cache state.</returns>
-    public async Task<CacheStatistics> GetStatisticsAsync()
+    /// <exception cref="ObjectDisposedException">Thrown if the service has been disposed.</exception>
+    public Task<CacheStatistics> GetStatisticsAsync()
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
         var stats = new CacheStatistics
         {
             TotalItems = _cache.Count,
@@ -159,7 +184,22 @@ public class CacheService
             OldestItemAge = GetOldestItemAge()
         };
 
-        return stats;
+        return Task.FromResult(stats);
+    }
+
+    /// <summary>
+    /// Stops the background cleanup task and releases its cancellation token source.
+    /// Subsequent calls to the cache methods throw <see cref="ObjectDisposedException"/>.
+    /// Calling this method more than once has no effect.
+    /// </summary>
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+        _cleanupTokenSource.Cancel();
+        _cleanupTokenSource.Dispose();
     }
 
     private double GetEstimatedMemoryUsage()
@@ -182,12 +222,15 @@ public class CacheService
 
     private async Task StartCleanupTaskAsync()
     {
+        // Capture the token once: the source is disposed on shutdown, and reading Token afterwards throws
+        var cleanupToken = _cleanupTokenSource.Token;
+
         // Periodically clean up expired items every 60 seconds
-        while (!_cleanupTokenSource.Token.IsCancellationRequested)
+        while (!cleanupToken.IsCancellationRequested)
         {
             try
             {
-                await Task.Delay(CleanupInterval, _cleanupTokenSource.Token);
+                await Task.Delay(CleanupInterval, cleanupToken);
 
                 var expiredKeys = _cache
                     .Where(kvp => kvp.Value.ExpiresAt < DateTime.UtcNow)
