@@ -60,7 +60,8 @@ public sealed class Location : IEquatable<Location>
                 Math.Cos(DegreesToRadians(Latitude.Value)) * Math.Cos(DegreesToRadians(other.Latitude.Value)) *
                 Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
 
-        var c = 2 * Math.Asin(Math.Sqrt(a));
+        // Rounding can push 'a' marginally outside [0, 1] for near-antipodal points; clamp so Asin never yields NaN.
+        var c = 2 * Math.Asin(Math.Sqrt(Math.Clamp(a, 0.0, 1.0)));
         return earthRadiusKm * c;
     }
 

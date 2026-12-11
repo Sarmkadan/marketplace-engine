@@ -578,6 +578,105 @@ public class ValueObjectEdgeCaseTests
     }
 
     /// <summary>
+    /// Tests that DistanceTo returns zero for two locations with identical coordinates.
+    /// </summary>
+    [Fact]
+    public void Location_DistanceTo_SamePoint_ReturnsZero()
+    {
+        // Arrange
+        var loc1 = new Location("Berlin", "BE", "DE", null, 52.52, 13.405);
+        var loc2 = new Location("Berlin", "BE", "DE", null, 52.52, 13.405);
+
+        // Act
+        var distance = loc1.DistanceTo(loc2);
+
+        // Assert
+        distance.Should().Be(0);
+    }
+
+    /// <summary>
+    /// Tests that DistanceTo matches the known Hamburg-Berlin great-circle distance (about 255 km) within 1%.
+    /// </summary>
+    [Fact]
+    public void Location_DistanceTo_HamburgToBerlin_IsAboutTwoHundredFiftyFiveKm()
+    {
+        // Arrange
+        var hamburg = new Location("Hamburg", "HH", "DE", null, 53.5511, 9.9937);
+        var berlin = new Location("Berlin", "BE", "DE", null, 52.5200, 13.4050);
+
+        // Act
+        var distance = hamburg.DistanceTo(berlin);
+
+        // Assert
+        distance.Should().NotBeNull();
+        distance!.Value.Should().BeInRange(255 * 0.99, 255 * 1.01);
+    }
+
+    /// <summary>
+    /// Tests that DistanceTo returns half the Earth's circumference (about 20015 km) for antipodal points
+    /// and never NaN, even where floating-point error pushes the haversine term above 1.
+    /// </summary>
+    [Theory]
+    [InlineData(0.0, 0.0, 0.0, 180.0)]
+    [InlineData(45.0, 0.0, -45.0, 180.0)]
+    [InlineData(51.0579, 115.3749, -51.0579, -64.6251)] // haversine term evaluates to 1.0000000000000002
+    [InlineData(86.9738, 33.5461, -86.9738, -146.4539)] // haversine term evaluates to 1.0000000000000002
+    public void Location_DistanceTo_AntipodalPoints_ReturnsHalfCircumferenceNotNaN(double lat1, double lon1, double lat2, double lon2)
+    {
+        // Arrange
+        var loc1 = new Location("Point A", "ST", "US", null, lat1, lon1);
+        var loc2 = new Location("Point B", "ST", "US", null, lat2, lon2);
+
+        // Act
+        var distance = loc1.DistanceTo(loc2);
+
+        // Assert
+        distance.Should().NotBeNull();
+        double.IsNaN(distance!.Value).Should().BeFalse();
+        distance.Value.Should().BeInRange(20015 * 0.99, 20015 * 1.01);
+    }
+
+    /// <summary>
+    /// Tests that points on either side of the antimeridian (179.9 and -179.9 longitude) are measured
+    /// as close together (0.2 degrees apart, about 22 km at the equator), not as roughly 40000 km apart.
+    /// </summary>
+    [Fact]
+    public void Location_DistanceTo_AcrossAntimeridian_IsShortDistance()
+    {
+        // Arrange
+        var east = new Location("East", "ST", "US", null, 0.0, 179.9);
+        var west = new Location("West", "ST", "US", null, 0.0, -179.9);
+
+        // Act
+        var distance = east.DistanceTo(west);
+
+        // Assert
+        distance.Should().NotBeNull();
+        distance!.Value.Should().BeInRange(22.0, 22.5);
+    }
+
+    /// <summary>
+    /// Tests that DistanceTo returns null when either location is missing its latitude or longitude.
+    /// </summary>
+    [Theory]
+    [InlineData(null, 13.405, 52.52, 13.405)]
+    [InlineData(52.52, null, 52.52, 13.405)]
+    [InlineData(52.52, 13.405, null, 13.405)]
+    [InlineData(52.52, 13.405, 52.52, null)]
+    [InlineData(null, null, 52.52, 13.405)]
+    [InlineData(null, null, null, null)]
+    public void Location_DistanceTo_MissingCoordinates_ReturnsNull(double? lat1, double? lon1, double? lat2, double? lon2)
+    {
+        // Arrange
+        var first = new Location("First", "ST", "DE", null, lat1, lon1);
+        var second = new Location("Second", "ST", "DE", null, lat2, lon2);
+
+        // Act & Assert
+        first.DistanceTo(second).Should().BeNull();
+        second.DistanceTo(first).Should().BeNull();
+    }
+
+    /// <summary>
     /// Tests Location ToString method formats correctly.
     /// </summary>
     [Theory]
