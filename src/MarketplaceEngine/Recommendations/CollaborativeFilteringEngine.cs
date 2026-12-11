@@ -264,7 +264,8 @@ public sealed class CollaborativeFilteringEngine : IRecommendationEngine
             categoryWeights[catId] = w + signal.Weight;
         }
 
-        var maxCatWeight = categoryWeights.Values.Max();
+        // Empty when MinAffinitySignals is 0 and the user has no categorised signals; no candidates then fall back to trending.
+        var maxCatWeight = categoryWeights.Values.DefaultIfEmpty(0.0).Max();
         if (maxCatWeight == 0.0)
             maxCatWeight = 1.0;
 
@@ -338,7 +339,7 @@ public sealed class CollaborativeFilteringEngine : IRecommendationEngine
         HashSet<Guid> interactedListings,
         CancellationToken cancellationToken)
     {
-        var userVector = history.ToDictionary(s => s.ListingId, s => s.Weight);
+        var userVector = AggregateWeights(history);
         var scores = new ConcurrentDictionary<Guid, double>();
 
         // Cap the number of seed listings examined to bound worst-case complexity.
@@ -354,7 +355,7 @@ public sealed class CollaborativeFilteringEngine : IRecommendationEngine
                     var neighbourHistory =
                         await _activityTracker.GetUserHistoryAsync(neighbourId, null, ct);
 
-                    var similarity = CosineSimilarity(userVector, neighbourHistory);
+                    var similarity = CosineSimilarity(userVector, AggregateWeights(neighbourHistory));
                     if (similarity < _options.MinSimilarityThreshold)
                         continue;
 
@@ -389,22 +390,37 @@ public sealed class CollaborativeFilteringEngine : IRecommendationEngine
     }
 
     /// <summary>
-    /// Computes cosine similarity between a user's interaction vector and a neighbour's history.
+    /// Sums signal weights per listing so that each listing is one dimension of the interaction vector.
+    /// </summary>
+    private static Dictionary<Guid, double> AggregateWeights(IEnumerable<UserActivitySignal> signals)
+    {
+        var vector = new Dictionary<Guid, double>();
+        foreach (var signal in signals)
+        {
+            vector.TryGetValue(signal.ListingId, out var current);
+            vector[signal.ListingId] = current + signal.Weight;
+        }
+
+        return vector;
+    }
+
+    /// <summary>
+    /// Computes cosine similarity between two aggregated interaction vectors.
     /// Returns 0 when either vector has zero magnitude.
     /// </summary>
     private static double CosineSimilarity(
         Dictionary<Guid, double> vectorA,
-        IReadOnlyList<UserActivitySignal> historyB)
+        Dictionary<Guid, double> vectorB)
     {
-        double dot = 0.0, magB = 0.0;
-        double magA = vectorA.Values.Sum(v => v * v);
-
-        foreach (var signal in historyB)
+        double dot = 0.0;
+        foreach (var (listingId, b) in vectorB)
         {
-            magB += signal.Weight * signal.Weight;
-            if (vectorA.TryGetValue(signal.ListingId, out var a))
-                dot += a * signal.Weight;
+            if (vectorA.TryGetValue(listingId, out var a))
+                dot += a * b;
         }
+
+        double magA = vectorA.Values.Sum(v => v * v);
+        double magB = vectorB.Values.Sum(v => v * v);
 
         return (magA == 0.0 || magB == 0.0) ? 0.0 : dot / (Math.Sqrt(magA) * Math.Sqrt(magB));
     }
