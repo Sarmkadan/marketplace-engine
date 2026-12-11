@@ -127,7 +127,7 @@ public class FullTextSearchService
         cancellationToken.ThrowIfCancellationRequested();
 
         return active
-            .Where(l => l.Title.Contains(prefix, StringComparison.OrdinalIgnoreCase))
+            .Where(l => l.Title.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(l => l.IsFeatured)
             .ThenByDescending(l => l.ViewCount)
             .Select(l => l.Title)
@@ -159,8 +159,8 @@ public class FullTextSearchService
                     matchedFields.Add("title");
             }
 
-            if (listing.Tags.Any(tag => tag.Equals(term, StringComparison.Ordinal)
-                                     || tag.Contains(term, StringComparison.Ordinal)))
+            if (listing.Tags.Any(tag => tag.Equals(term, StringComparison.OrdinalIgnoreCase)
+                                     || tag.Contains(term, StringComparison.OrdinalIgnoreCase)))
             {
                 score += TagBoost;
                 if (!matchedFields.Contains("tags"))
@@ -217,7 +217,7 @@ public class FullTextSearchService
 
         if (request.Tags is { Count: > 0 })
         {
-            var normalized = request.Tags.Select(t => t.ToLowerInvariant()).ToHashSet();
+            var normalized = request.Tags.ToHashSet(StringComparer.OrdinalIgnoreCase);
             scored = scored.Where(s => s.listing.Tags.Any(t => normalized.Contains(t))).ToList();
         }
 
@@ -290,7 +290,7 @@ public class FullTextSearchService
     {
         var values = listings
             .SelectMany(l => l.Tags)
-            .GroupBy(t => t)
+            .GroupBy(t => t, StringComparer.OrdinalIgnoreCase)
             .OrderByDescending(g => g.Count())
             .Take(maxBuckets)
             .Select(g => new FacetValue { Label = g.Key, Value = g.Key, Count = g.Count() })
